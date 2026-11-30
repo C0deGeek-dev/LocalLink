@@ -106,6 +106,7 @@ export function mountSessions(document, window) {
   const model = new Sessions({
     origin: window.location.origin, fetch: window.fetch.bind(window), socket: (url) => new window.WebSocket(url),
     schedule: window.setTimeout.bind(window), unschedule: window.clearTimeout.bind(window),
+    visible: () => !window.document.hidden, online: () => window.navigator.onLine !== false,
     changed(state) {
       announceReply(state);
       if (!frame) frame = window.requestAnimationFrame(() => { frame = null; render(); });
@@ -129,7 +130,7 @@ export function mountSessions(document, window) {
     return nodes;
   }
   function renderTimeline() {
-    const key = JSON.stringify([model.key, model.history, model.entries]);
+    const key = JSON.stringify([model.key, model.history, model.entries, model.showThinking]);
     if (key === timelineKey) return;
     timelineKey = key;
     const timeline = el('timeline');
@@ -152,6 +153,19 @@ export function mountSessions(document, window) {
     historyKeys = nextKeys;
     let group;
     model.entries.forEach((entry, index) => {
+      if (entry.type === 'reasoning') {
+        group = null;
+        if (!model.showThinking || !entry.text) return;
+        // Thinking is the model's own working, not an answer: it is set apart,
+        // collapsible, and only here when this device asked for it.
+        const thinking = make('details', null, 'thinking');
+        thinking.dataset.activity = `thinking-${index}`;
+        thinking.dataset.key = `${model.key}/entry/${index}`;
+        thinking.open = open.has(`thinking-${index}`);
+        thinking.append(make('summary', 'Thinking'), make('pre', entry.text, 'message-text'));
+        nodes.push(thinking);
+        return;
+      }
       if (entry.type !== 'tool') {
         group = null;
         if (!entry.text) return;
@@ -363,7 +377,9 @@ export function mountSessions(document, window) {
   el('session-check-access').addEventListener('click', () => el('check-connection').click());
   window.addEventListener('offline', () => model.fail('disconnected'));
   window.addEventListener('pagehide', () => model.close('disconnected'));
-  window.addEventListener('pageshow', () => model.emit());
+  window.addEventListener('pageshow', () => { model.resume(); model.emit(); });
+  window.addEventListener('online', () => model.resume());
+  window.document.addEventListener('visibilitychange', () => { if (!window.document.hidden) model.resume(); });
   render();
   return model;
 }

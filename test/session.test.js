@@ -628,3 +628,124 @@ test('a truncated history that holds the accepted message shows it once', async 
   f.emit(f.snapshot({ epoch: 'next', seq: 7, history_truncated: true, history: [{ role: 'user', text: 'Sup' }, { role: 'assistant', text: 'Hi' }] }));
   assert.deepEqual(f.model.entries, []);
 });
+
+// ---- automatic reconnect ----------------------------------------------------
+
+function autoFixture(options = {}) {
+  const f = fixture();
+  let visible = true, online = true;
+  const view = { get visible() { return visible; }, set visible(v) { visible = v; }, get online() { return online; }, set online(v) { online = v; } };
+  Object.assign(f.model, { visible: () => visible, online: () => online });
+  if (options.retryDelays) f.model.retryDelays = options.retryDelays;
+  const fire = () => { const [key, fn] = [...f.timers.entries()].at(-1) || []; if (key) f.timers.delete(key); if (fn) fn(); return Boolean(fn); };
+  return { ...f, view, fire };
+}
+
+test('a connection that drops while the page is visible reattaches by itself with growing waits', async () => {
+  const f = autoFixture({ retryDelays: [500, 2000] });
+  const waits = [];
+  const schedule = f.model.schedule;
+  f.model.schedule = (fn, ms) => { waits.push(ms); return schedule(fn, ms); };
+  await f.attach();
+  const known = waits.length;
+  f.connections[0].onclose();
+  assert.equal(f.model.phase, 'disconnected');
+  assert.equal(f.connections.length, 1, 'nothing is retried before the wait is over');
+  f.fire();
+  assert.equal(f.connections.length, 2, 'the retry attached a new socket');
+  assert.equal(f.model.phase, 'connecting');
+  f.connections[1].onclose();
+  assert.deepEqual(waits.slice(known).filter((ms) => ms < 15000), [500, 2000]);
+});
+
+test('a ready snapshot resets the backoff and the retry keeps the stale view marked', async () => {
+  const f = autoFixture(); await f.attach();
+  f.connections[0].onclose(); f.fire();
+  assert.equal(f.model.viewStale, true);
+  f.emit({ type: 'attached', session_id: first.id, epoch: 'e2', capabilities: ['acks', 'resume'] });
+  f.emit(f.snapshot({ epoch: 'e2', seq: 1, history: [{ role: 'user', text: 'Asked while away' }] }));
+  assert.equal(f.model.ready, true);
+  assert.equal(f.model.retryAttempt, 0);
+  assert.equal(f.model.history[0].text, 'Asked while away');
+});
+
+test('retries stop after the bounded attempts and wait for the person or the page', async () => {
+  const f = autoFixture({ retryDelays: [10, 20] }); await f.attach();
+  f.connections[0].onclose(); f.fire();
+  f.connections[1].onclose(); f.fire();
+  f.connections[2].onclose();
+  assert.equal(f.fire(), false, 'no third retry is scheduled');
+  assert.equal(f.model.phase, 'disconnected');
+  const sockets = f.connections.length;
+  f.model.resume();
+  assert.equal(f.connections.length, sockets + 1, 'a page trigger tries again');
+});
+
+test('a hidden page or a missing network does not retry, and coming back does', async () => {
+  const f = autoFixture(); await f.attach();
+  f.view.visible = false;
+  f.connections[0].onclose(); f.fire();
+  assert.equal(f.connections.length, 1);
+  assert.equal(f.model.resume(), false);
+  f.view.visible = true; f.view.online = false;
+  assert.equal(f.model.resume(), false);
+  f.view.online = true;
+  assert.equal(f.model.resume(), true);
+  assert.equal(f.connections.length, 2);
+});
+
+test('only a plain disconnect is retried: closed, refused, incompatible and unpaired are not', async () => {
+  for (const phase of ['closed', 'refused', 'incompatible']) {
+    const f = autoFixture(); await f.attach();
+    f.model.fail(phase);
+    assert.equal(f.fire(), false, phase);
+    assert.equal(f.model.resume(), false, phase);
+    assert.equal(f.connections.length, 1, phase);
+  }
+  const f = autoFixture(); await f.attach();
+  f.model.authorized = false; f.model.fail('disconnected');
+  assert.equal(f.model.phase, 'unpaired'); assert.equal(f.fire(), false);
+  assert.equal(f.model.resume(), false);
+});
+
+test('resume never touches a healthy connection or resends what was in flight', async () => {
+  const f = autoFixture(); await f.attach();
+  assert.equal(f.model.resume(), false, 'ready: nothing to resume');
+  assert.equal(f.connections.length, 1);
+  f.model.submit('Do the thing');
+  assert.equal(f.connections[0].sent.at(-1).command.text, 'Do the thing');
+  f.connections[0].onclose(); f.fire();
+  assert.equal(f.connections[1].sent.length, 0, 'nothing is replayed on the new socket');
+  assert.match(f.model.outcomeIssue, /Outcome unknown/);
+  assert.equal(f.model.entries.find((entry) => entry.text === 'Do the thing').delivery, 'unknown');
+});
+
+// ---- the model's reasoning ---------------------------------------------------
+
+test('reasoning from the PC is kept apart from the answer, live and from a snapshot', async () => {
+  const f = fixture(); await f.attach({ turn: 'running', busy: true, turn_text: '', turn_reasoning: 'Weighing the options' });
+  assert.deepEqual(f.model.entries.map((entry) => [entry.type, entry.text]), [['reasoning', 'Weighing the options']]);
+  f.emit({ type: 'reasoning_delta', text: ' and then some' }, { seq: 6 });
+  assert.equal(f.model.entries.at(-1).text, 'Weighing the options and then some');
+  f.emit({ type: 'text_delta', text: 'The answer' }, { seq: 7 });
+  assert.deepEqual(f.model.entries.map((entry) => entry.type), ['reasoning', 'assistant']);
+  f.emit({ type: 'reasoning_delta', text: 'More thinking after the text' }, { seq: 8 });
+  assert.deepEqual(f.model.entries.map((entry) => entry.type), ['reasoning', 'assistant', 'reasoning']);
+  assert.equal(f.model.entries[1].text, 'The answer');
+});
+
+test('thinking is shown as thinking, never as an answer, and a snapshot without it still works', async () => {
+  const f = fixture(); await f.attach({ turn: 'running', busy: true, turn_text: '' });
+  f.emit({ type: 'turn_started' }, { seq: 6 });
+  f.emit({ type: 'reasoning_delta', text: 'Hmm' }, { seq: 7 });
+  assert.equal(f.model.entries.some((entry) => entry.type === 'assistant' && entry.text), false);
+  assert.equal(f.model.entries.at(-1).type, 'reasoning');
+});
+
+test('a snapshot whose reasoning is not text is refused', async () => {
+  const f = fixture();
+  await f.model.loadProject(workspace.id); f.model.openProjectSession(workspace.id, first.id);
+  f.emit({ type: 'attached', session_id: first.id, epoch: 'epoch', capabilities: ['acks', 'resume'] });
+  f.emit(f.snapshot({ turn: 'running', busy: true, turn_reasoning: { not: 'text' } }));
+  assert.equal(f.model.phase, 'incompatible');
+});

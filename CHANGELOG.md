@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.7 — unreleased
+
+- A session that was thinking when this device attached now shows the question
+  it is answering. Before, the prompt only appeared once the PC finished the
+  turn. This needs the matching LocalPilot, which publishes the prompt when
+  the turn starts.
+- The app reconnects by itself after a lost connection, so a phone whose
+  screen went off or whose network changed no longer waits on "Connection
+  lost" until Reconnect is pressed. It tries when the page is visible again,
+  the network is back or the page is restored, and a dropped connection is
+  retried a few times with growing waits. Closed, refused, incompatible and
+  unpaired sessions are never retried, and nothing that was in flight is sent
+  again; Reconnect stays.
+- Devices has a Show thinking setting, off by default and kept on this device
+  only. When on, a session shows the model's thinking in a collapsible block
+  apart from its answer, including the thinking so far when the device
+  attaches mid-turn.
+
 ## 0.1.6 — unreleased
 
 - The conversation stays on the newest message when the chat area gets
